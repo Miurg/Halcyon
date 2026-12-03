@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
-#include <memory>
 #include <utility>
+#include <vector>
 #include <taskflow/taskflow.hpp>
 
 #include "JobsCore/JobNode.hpp"
@@ -39,42 +39,123 @@ JobHandle JobManager::submit(std::function<void()> work, const JobDesc& desc)
 
 	if (_shuttingDown.load(std::memory_order_acquire))
 	{
-		node->work = nullptr;
-		node->finish(JobStatus::Cancelled);
+		completeNode(node, JobStatus::Cancelled);
 		return JobHandle(std::move(node));
 	}
 
-	tf::Executor& targetExecutor =
-	    (desc.lane == JobLane::Background) ? _runtime.backgroundExecutor() : _runtime.executor();
+	for (const JobHandle& dep : desc.dependencies)
+	{
+		if (!dep._node) continue;
 
-	targetExecutor.silent_async(
-	    [this, node]()
-	    {
-		    if (_shuttingDown.load(std::memory_order_acquire))
-		    {
-			    node->work = nullptr;
-			    node->finish(JobStatus::Cancelled);
-			    return;
-		    }
+		std::lock_guard<std::mutex> lock(dep._node->dependentsMutex);
+		if (!dep._node->closedForDependents)
+		{
+			node->remainingDeps.fetch_add(1, std::memory_order_relaxed);
+			dep._node->dependents.push_back(node);
+		}
+		else if (dep._node->status.load(std::memory_order_acquire) == JobStatus::Cancelled)
+		{
+			node->hasCancelledDependency.store(true, std::memory_order_relaxed);
+		}
+	}
 
-		    node->status.store(JobStatus::Running, std::memory_order_relaxed);
-		    {
-#ifdef TRACY_ENABLE
-			    ZoneTransientN(zone, node->name ? node->name : "JobManager::job", true);
-#endif
-			    node->work();
-		    }
-		    node->work = nullptr;
-		    node->finish(JobStatus::Completed);
-	    });
+	if (node->remainingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1)
+	{
+		dispatchNode(node);
+	}
 
 	return JobHandle(std::move(node));
+}
+
+JobHandle JobManager::then(const JobHandle& dependency, std::function<void()> work, JobLane lane, const char* name)
+{
+	const JobHandle deps[] = {dependency};
+	return submit(std::move(work), JobDesc{lane, name, deps});
+}
+
+void JobManager::dispatchNode(const std::shared_ptr<JobNode>& node)
+{
+	if (_shuttingDown.load(std::memory_order_acquire) || node->hasCancelledDependency.load(std::memory_order_acquire))
+	{
+		completeNode(node, JobStatus::Cancelled);
+		return;
+	}
+
+	if (node->lane == JobLane::MainThread)
+	{
+		{
+			std::lock_guard<std::mutex> lock(_mainQueueMutex);
+			if (!_shuttingDown.load(std::memory_order_acquire))
+			{
+				_mainThreadQueue.push_back(node);
+				return;
+			}
+		}
+		completeNode(node, JobStatus::Cancelled);
+		return;
+	}
+
+	tf::Executor& targetExecutor =
+	    (node->lane == JobLane::Background) ? _runtime.backgroundExecutor() : _runtime.executor();
+
+	targetExecutor.silent_async([this, node]() { executeNode(node); });
+}
+
+void JobManager::executeNode(const std::shared_ptr<JobNode>& node)
+{
+	if (_shuttingDown.load(std::memory_order_acquire) || node->hasCancelledDependency.load(std::memory_order_acquire))
+	{
+		completeNode(node, JobStatus::Cancelled);
+		return;
+	}
+
+	node->status.store(JobStatus::Running, std::memory_order_relaxed);
+	{
+#ifdef TRACY_ENABLE
+		ZoneTransientN(zone, node->name ? node->name : "JobManager::job", true);
+#endif
+		node->work();
+	}
+	completeNode(node, JobStatus::Completed);
+}
+
+void JobManager::completeNode(const std::shared_ptr<JobNode>& node, JobStatus finalStatus)
+{
+	node->work = nullptr;
+
+	std::vector<std::shared_ptr<JobNode>> readyDependents;
+	{
+		std::lock_guard<std::mutex> lock(node->dependentsMutex);
+		node->closedForDependents = true;
+		node->status.store(finalStatus, std::memory_order_release);
+		readyDependents = std::move(node->dependents);
+	}
+	node->status.notify_all();
+
+	for (const std::shared_ptr<JobNode>& dependent : readyDependents)
+	{
+		if (finalStatus == JobStatus::Cancelled)
+		{
+			dependent->hasCancelledDependency.store(true, std::memory_order_relaxed);
+		}
+
+		if (dependent->remainingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1)
+		{
+			dispatchNode(dependent);
+		}
+	}
 }
 
 void JobManager::wait(const JobHandle& handle)
 {
 	if (!handle._node) return;
 	if (JobNode::isTerminal(handle._node->status.load(std::memory_order_acquire))) return;
+
+	if (isMainThread() && handle._node->lane == JobLane::MainThread)
+	{
+		std::cerr << "JobManager: cannot block main thread waiting on a MainThread job" << std::endl;
+		std::abort();
+	}
 
 	tf::Executor& workerExecutor = _runtime.executor();
 	if (workerExecutor.this_worker_id() >= 0)
@@ -105,6 +186,45 @@ void JobManager::waitAll(std::span<const JobHandle> handles)
 	{
 		wait(handle);
 	}
+}
+
+std::size_t JobManager::pumpMainThread(std::chrono::microseconds budget)
+{
+	if (!isMainThread())
+	{
+		std::cerr << "JobManager: pumpMainThread must be called on the main thread" << std::endl;
+		std::abort();
+	}
+
+#ifdef TRACY_ENABLE
+	ZoneScopedN("JobManager::pumpMainThread");
+#endif
+
+	const auto startTime = std::chrono::steady_clock::now();
+	std::size_t executedCount = 0;
+
+	for (;;)
+	{
+		if (executedCount > 0 && budget != std::chrono::microseconds::max())
+		{
+			const auto elapsed =
+			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - startTime);
+			if (elapsed >= budget) break;
+		}
+
+		std::shared_ptr<JobNode> node;
+		{
+			std::lock_guard<std::mutex> lock(_mainQueueMutex);
+			if (_mainThreadQueue.empty()) break;
+			node = std::move(_mainThreadQueue.front());
+			_mainThreadQueue.pop_front();
+		}
+
+		executeNode(node);
+		++executedCount;
+	}
+
+	return executedCount;
 }
 
 void JobManager::parallelForRange(std::size_t count, std::size_t grainSize,
@@ -242,6 +362,21 @@ void JobManager::shutdown()
 		std::abort();
 	}
 
-	_shuttingDown.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(_mainQueueMutex);
+		_shuttingDown.store(true, std::memory_order_release);
+	}
+
 	_runtime.waitForAll();
+
+	std::deque<std::shared_ptr<JobNode>> pendingMain;
+	{
+		std::lock_guard<std::mutex> lock(_mainQueueMutex);
+		pendingMain.swap(_mainThreadQueue);
+	}
+
+	for (const std::shared_ptr<JobNode>& node : pendingMain)
+	{
+		completeNode(node, JobStatus::Cancelled);
+	}
 }
