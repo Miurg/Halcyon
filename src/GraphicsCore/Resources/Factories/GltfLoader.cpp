@@ -16,10 +16,10 @@ GltfLoader::loadRenderAssetFromFile(const char path[MAX_PATH_LEN], int vertexInd
                                     BindlessTextureDSetComponent& dSetComponent, DescriptorManager& descriptorManager,
                                     tinygltf::Model& model, TextureManager& textureManager,
                                     RenderAssetManager& renderAssetManager, MaterialManager& materialManager,
-                                    VulkanDevice& vulkanDevice, VmaAllocator allocator, JobManager& jobManager)
+                                    VulkanDevice& vulkanDevice, VmaAllocator allocator)
 {
 	MaterialMaps materialMaps = materialsParser(model, textureManager, materialManager, dSetComponent, descriptorManager,
-	                                            bufferManager, path, vulkanDevice, allocator, jobManager);
+	                                            bufferManager, path, vulkanDevice, allocator);
 
 	std::vector<Vertex> localVertices;
 	std::vector<uint32_t> localIndices;
@@ -54,7 +54,7 @@ GltfLoader::loadRenderAssetFromFile(const char path[MAX_PATH_LEN], int vertexInd
 
 		for (size_t i = 0; i < model.meshes.size(); ++i)
 		{
-			meshJobs.push_back(jobManager.submit(
+			meshJobs.push_back(JobManager::submit(
 			    [&, i]()
 			    {
 				    try
@@ -74,7 +74,7 @@ GltfLoader::loadRenderAssetFromFile(const char path[MAX_PATH_LEN], int vertexInd
 			    JobDesc{JobLane::Worker, "GltfLoader::parseMesh"}));
 		}
 
-		jobManager.waitAll(meshJobs);
+		JobManager::waitAll(meshJobs);
 		if (firstError) std::rethrow_exception(firstError);
 
 		size_t totalVertices = 0;
@@ -162,7 +162,7 @@ GltfLoader::loadMaterialTexture(tinygltf::Model& model, const std::map<std::stri
                                 const char* paramName, bool isSrgb, TextureHandle fallback, const char* filePath,
                                 std::vector<TextureHandle>& ownedTextures, TextureManager& textureManager,
                                 BindlessTextureDSetComponent& dSetComponent, DescriptorManager& descriptorManager,
-                                VulkanDevice& vulkanDevice, VmaAllocator allocator, JobManager& jobManager)
+                                VulkanDevice& vulkanDevice, VmaAllocator allocator)
 {
 	auto paramIt = params.find(paramName);
 	if (paramIt == params.end()) return fallback;
@@ -211,7 +211,7 @@ GltfLoader::loadMaterialTexture(tinygltf::Model& model, const std::map<std::stri
 	}
 	if (!img.image.empty() && img.width > 0 && img.height > 0)
 	{
-		auto rgbaPixels = ImageConverter::convertToRGBA(img, jobManager);
+		auto rgbaPixels = ImageConverter::convertToRGBA(img);
 		if (!rgbaPixels.empty())
 		{
 			TextureHandle handle = TextureFactory::createBindlessTexture(
@@ -227,8 +227,7 @@ GltfLoader::loadMaterialTexture(tinygltf::Model& model, const std::map<std::stri
 MaterialMaps GltfLoader::materialsParser(tinygltf::Model& model, TextureManager& textureManager,
                                          MaterialManager& materialManager, BindlessTextureDSetComponent& dSetComponent,
                                          DescriptorManager& descriptorManager, BufferManager& bufferManager,
-                                         const char* filePath, VulkanDevice& vulkanDevice, VmaAllocator allocator,
-                                         JobManager& jobManager)
+                                         const char* filePath, VulkanDevice& vulkanDevice, VmaAllocator allocator)
 {
 	MaterialMaps maps;
 	glm::vec4 colorFactor = {1.0f, 1.0f, 1.0f, 1.0f}; // Default white
@@ -286,7 +285,7 @@ MaterialMaps GltfLoader::materialsParser(tinygltf::Model& model, TextureManager&
 
 		material.textureIndex = loadMaterialTexture(model, model.materials[i].values, "baseColorTexture", /*isSrgb*/ true,
 		                                            whiteTexture, filePath, maps.ownedTextures, textureManager,
-		                                            dSetComponent, descriptorManager, vulkanDevice, allocator, jobManager)
+		                                            dSetComponent, descriptorManager, vulkanDevice, allocator)
 		                            .id;
 		if (material.textureIndex != ~0u && material.textureIndex != static_cast<uint32_t>(whiteTexture.id))
 		{
@@ -295,7 +294,7 @@ MaterialMaps GltfLoader::materialsParser(tinygltf::Model& model, TextureManager&
 		material.normalMapIndex =
 		    loadMaterialTexture(model, model.materials[i].additionalValues, "normalTexture", /*isSrgb*/ false,
 		                        defaultNormalTexture, filePath, maps.ownedTextures, textureManager, dSetComponent,
-		                        descriptorManager, vulkanDevice, allocator, jobManager)
+		                        descriptorManager, vulkanDevice, allocator)
 		        .id;
 		if (material.normalMapIndex != ~0u && material.normalMapIndex != static_cast<uint32_t>(defaultNormalTexture.id))
 		{
@@ -305,7 +304,7 @@ MaterialMaps GltfLoader::materialsParser(tinygltf::Model& model, TextureManager&
 		material.metallicRoughnessIndex =
 		    loadMaterialTexture(model, model.materials[i].values, "metallicRoughnessTexture", /*isSrgb*/ false,
 		                        defaultMRTexture, filePath, maps.ownedTextures, textureManager, dSetComponent,
-		                        descriptorManager, vulkanDevice, allocator, jobManager)
+		                        descriptorManager, vulkanDevice, allocator)
 		        .id;
 		if (material.metallicRoughnessIndex != ~0u &&
 		    material.metallicRoughnessIndex != static_cast<uint32_t>(defaultMRTexture.id))
@@ -328,7 +327,7 @@ MaterialMaps GltfLoader::materialsParser(tinygltf::Model& model, TextureManager&
 		material.emissiveIndex =
 		    loadMaterialTexture(model, model.materials[i].additionalValues, "emissiveTexture", /*isSrgb*/ true,
 		                        defaultEmissiveTexture, filePath, maps.ownedTextures, textureManager, dSetComponent,
-		                        descriptorManager, vulkanDevice, allocator, jobManager)
+		                        descriptorManager, vulkanDevice, allocator)
 		        .id;
 		if (material.emissiveIndex != ~0u && material.emissiveIndex != static_cast<uint32_t>(defaultEmissiveTexture.id))
 		{

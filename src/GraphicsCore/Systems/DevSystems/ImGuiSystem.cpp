@@ -44,9 +44,6 @@
 #include "SmithCore/Renderables.hpp"
 #include "GraphicsCore/Systems/DevSystems/ComponentInspector.hpp"
 #include "GraphicsCore/Systems/DevSystems/FileInspector.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
-#include "JobsCore/Managers/JobManager.hpp"
 #include <exception>
 #include <chrono>
 #include <unordered_set>
@@ -456,8 +453,7 @@ void ImGuiSystem::update(GeneralManager& gm)
 			    gm.getContextComponent<PipelineManagerContext, PipelineManagerComponent>()->pipelineManager;
 			VulkanDevice* vulkanDevice =
 			    gm.getContextComponent<MainVulkanDeviceContext, VulkanDeviceComponent>()->vulkanDeviceInstance;
-			JobManager* jobManager = gm.getContextComponent<JobManagerContext, JobManagerComponent>()->jobManager;
-			sr->update(*pipelineManager, *vulkanDevice, *jobManager);
+			sr->update(*pipelineManager, *vulkanDevice);
 			if (cameraVisible && sr->isReloading())
 			{
 				ImGui::SameLine();

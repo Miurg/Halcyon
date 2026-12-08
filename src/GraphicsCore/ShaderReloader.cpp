@@ -162,7 +162,7 @@ bool ShaderReloader::compileShader(const ShaderInfo& shader, const std::string& 
 	return true;
 }
 
-void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& device, JobManager& jobManager)
+void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& device)
 {
 	if (isReloading()) return;
 
@@ -208,7 +208,7 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 		std::string outSpvPath = (std::filesystem::path(outDir) / outputFile).string();
 		std::string shadersDirCopy = shadersDir;
 
-		compileJobs.push_back(jobManager.submit(
+		compileJobs.push_back(JobManager::submit(
 		    [shader = std::move(shader), shadersDirCopy = std::move(shadersDirCopy), outSpvPath = std::move(outSpvPath),
 		     outputFile = std::move(outputFile), batchResult]()
 		    {
@@ -242,11 +242,11 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 	if (compileJobs.size() == 1)
 	{
 		_activeReload =
-		    jobManager.then(compileJobs[0], std::move(rebuildPipelines), JobLane::MainThread, "ShaderReloader::rebuild");
+		    JobManager::then(compileJobs[0], std::move(rebuildPipelines), JobLane::MainThread, "ShaderReloader::rebuild");
 	}
 	else
 	{
-		_activeReload = jobManager.submit(std::move(rebuildPipelines),
-		                                  JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs});
+		_activeReload = JobManager::submit(std::move(rebuildPipelines),
+		                                   JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs});
 	}
 }

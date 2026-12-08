@@ -146,8 +146,7 @@ SceneTemplateHandle SceneInstanceFactory::loadSceneInstance(
     const char path[MAX_PATH_LEN], int vertexIndexBInt, BufferManager& bufferManager,
     BindlessTextureDSetComponent& dSetComponent, DescriptorManager& descriptorManager, TextureManager& textureManager,
     RenderAssetManager& renderAssetManager, SceneTemplateManager& sceneTemplateManager,
-    MaterialManager& materialManager, VulkanDevice& vulkanDevice, VmaAllocator allocator, JobManager& jobManager,
-    int sceneIndex)
+    MaterialManager& materialManager, VulkanDevice& vulkanDevice, VmaAllocator allocator, int sceneIndex)
 {
 	if (sceneIndex < -1) throw std::runtime_error("glTF scene index cannot be less than -1");
 
@@ -261,7 +260,7 @@ SceneTemplateHandle SceneInstanceFactory::loadSceneInstance(
 	{
 		renderAssetHandle = GltfLoader::loadRenderAssetFromFile(
 		    path, vertexIndexBInt, bufferManager, dSetComponent, descriptorManager, model, textureManager,
-		    renderAssetManager, materialManager, vulkanDevice, allocator, jobManager);
+		    renderAssetManager, materialManager, vulkanDevice, allocator);
 	}
 
 	SceneTemplate sceneTemplate;

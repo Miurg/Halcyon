@@ -4,7 +4,7 @@
 
 #include "JobsCore/Managers/JobManager.hpp"
 
-std::vector<unsigned char> ImageConverter::convertToRGBA(const tinygltf::Image& img, JobManager& jobManager)
+std::vector<unsigned char> ImageConverter::convertToRGBA(const tinygltf::Image& img)
 {
 	if (img.image.empty() || img.width <= 0 || img.height <= 0)
 	{
@@ -30,7 +30,7 @@ std::vector<unsigned char> ImageConverter::convertToRGBA(const tinygltf::Image& 
 	const unsigned char* src = img.image.data();
 	unsigned char* dst = rgbaData.data();
 
-	jobManager.parallelFor(
+	JobManager::parallelFor(
 	    height,
 	    [src, dst, width, components](std::size_t yBegin, std::size_t yEnd)
 	    {

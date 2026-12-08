@@ -12,8 +12,6 @@
 #include "GraphicsCore/Resources/Managers/SceneTemplateManager.hpp"
 #include <cstdint>
 
-class JobManager;
-
 class HALCYON_API SceneInstanceFactory
 {
 public:
@@ -22,7 +20,7 @@ public:
 	                  BindlessTextureDSetComponent& dSetComponent, DescriptorManager& descriptorManager,
 	                  TextureManager& textureManager, RenderAssetManager& renderAssetManager,
 	                  SceneTemplateManager& sceneTemplateManager, MaterialManager& materialManager,
-	                  VulkanDevice& vulkanDevice, VmaAllocator allocator, JobManager& jobManager, int sceneIndex = -1);
+	                  VulkanDevice& vulkanDevice, VmaAllocator allocator, int sceneIndex = -1);
 	static bool unloadSceneInstance(SceneTemplateHandle sceneTemplateHandle, RenderAssetHandle renderAssetHandle,
 	                                SceneTemplateManager& sceneTemplateManager, RenderAssetManager& renderAssetManager,
 	                                TextureManager& textureManager, MaterialManager& materialManager,

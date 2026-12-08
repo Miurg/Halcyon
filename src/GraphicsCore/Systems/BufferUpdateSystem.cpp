@@ -14,8 +14,6 @@
 #include "GraphicsCore/Components/RenderAssetManagerComponent.hpp"
 #include "GraphicsCore/Components/TextureManagerComponent.hpp"
 #include "GraphicsCore/Resources/Managers/TextureManager.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
 #include "JobsCore/Managers/JobManager.hpp"
 #include "Shared/GpuStructs.h"
 
@@ -84,8 +82,7 @@ void BufferUpdateSystem::update(GeneralManager& gm)
 		}
 	}
 
-	JobManager& jobManager = *gm.getContextComponent<JobManagerContext, JobManagerComponent>()->jobManager;
-	jobManager.parallelFor(
+	JobManager::parallelFor(
 	    _orderedTransforms.size(),
 	    [this, transfromMeshPtr](std::size_t begin, std::size_t end)
 	    {

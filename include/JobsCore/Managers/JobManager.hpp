@@ -1,47 +1,42 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
-#include <deque>
 #include <functional>
-#include <memory>
-#include <mutex>
 #include <span>
-#include <thread>
 
 #include "HalcyonExport.hpp"
 #include "JobsCore/JobDesc.hpp"
 #include "JobsCore/JobHandle.hpp"
 #include "JobsCore/JobTypes.hpp"
 
-struct JobNode;
 class JobRuntime;
 
 class HALCYON_API JobManager final
 {
 public:
-	explicit JobManager(JobRuntime& runtime);
-	~JobManager();
+	JobManager() = delete;
 
-	JobManager(const JobManager&) = delete;
-	JobManager& operator=(const JobManager&) = delete;
-	JobManager(JobManager&&) = delete;
-	JobManager& operator=(JobManager&&) = delete;
+	static void init(JobRuntime& runtime);
+	static void shutdown();
+	static void destroy();
 
-	JobHandle submit(std::function<void()> work, const JobDesc& desc = {});
-	JobHandle then(const JobHandle& dependency, std::function<void()> work, JobLane lane = JobLane::Worker,
-	               const char* name = nullptr);
+	[[nodiscard]] static bool isInitialized() noexcept;
+	[[nodiscard]] static bool isShuttingDown() noexcept;
 
-	void wait(const JobHandle& handle);
-	void waitAll(std::span<const JobHandle> handles);
+	static JobHandle submit(std::function<void()> work, const JobDesc& desc = {});
+	static JobHandle then(const JobHandle& dependency, std::function<void()> work, JobLane lane = JobLane::Worker,
+	                      const char* name = nullptr);
 
-	std::size_t pumpMainThread(std::chrono::microseconds budget = std::chrono::microseconds::max());
+	static void wait(const JobHandle& handle);
+	static void waitAll(std::span<const JobHandle> handles);
+
+	static std::size_t pumpMainThread(std::chrono::microseconds budget = std::chrono::microseconds::max());
 
 	template <typename Func>
 	   requires(std::invocable<Func&, std::size_t, std::size_t> || std::invocable<Func&, std::size_t>)
-	void parallelFor(std::size_t count, Func&& body, std::size_t grainSize = 0, const char* name = nullptr)
+	static void parallelFor(std::size_t count, Func&& body, std::size_t grainSize = 0, const char* name = nullptr)
 	{
 		if (count == 0) return;
 
@@ -61,33 +56,19 @@ public:
 		}
 	}
 
-	[[nodiscard]] std::size_t workerCount() const noexcept;
-	[[nodiscard]] std::size_t backgroundWorkerCount() const noexcept;
-	[[nodiscard]] std::size_t totalWorkerCount() const noexcept;
+	[[nodiscard]] static std::size_t workerCount() noexcept;
+	[[nodiscard]] static std::size_t backgroundWorkerCount() noexcept;
+	[[nodiscard]] static std::size_t totalWorkerCount() noexcept;
 
-	[[nodiscard]] int currentWorkerIndex() const noexcept;
-	[[nodiscard]] int currentBackgroundWorkerIndex() const noexcept;
-	[[nodiscard]] int currentWorkerSlot() const noexcept;
+	[[nodiscard]] static int currentWorkerIndex() noexcept;
+	[[nodiscard]] static int currentBackgroundWorkerIndex() noexcept;
+	[[nodiscard]] static int currentWorkerSlot() noexcept;
 
-	[[nodiscard]] bool isMainThread() const noexcept;
-	[[nodiscard]] bool isWorkerThread() const noexcept;
-	[[nodiscard]] bool isShuttingDown() const noexcept;
-
-	void shutdown();
+	[[nodiscard]] static bool isMainThread() noexcept;
+	[[nodiscard]] static bool isWorkerThread() noexcept;
 
 private:
-	void dispatchNode(const std::shared_ptr<JobNode>& node);
-	void executeNode(const std::shared_ptr<JobNode>& node);
-	void completeNode(const std::shared_ptr<JobNode>& node, JobStatus finalStatus);
-
-	void parallelForRange(std::size_t count, std::size_t grainSize,
-	                      const std::function<void(std::size_t begin, std::size_t end)>& body,
-	                      const char* name = nullptr);
-
-	JobRuntime& _runtime;
-	std::thread::id _mainThreadId;
-	std::atomic<bool> _shuttingDown{false};
-
-	std::mutex _mainQueueMutex;
-	std::deque<std::shared_ptr<JobNode>> _mainThreadQueue;
+	static void parallelForRange(std::size_t count, std::size_t grainSize,
+	                             const std::function<void(std::size_t begin, std::size_t end)>& body,
+	                             const char* name = nullptr);
 };

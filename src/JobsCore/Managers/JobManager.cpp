@@ -1,8 +1,13 @@
 #include "JobsCore/Managers/JobManager.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <taskflow/taskflow.hpp>
@@ -14,98 +19,40 @@
 #include <tracy/Tracy.hpp>
 #endif
 
-JobManager::JobManager(JobRuntime& runtime) : _runtime(runtime), _mainThreadId(std::this_thread::get_id()) {}
-
-JobManager::~JobManager()
+namespace
 {
-	if (!_shuttingDown.load(std::memory_order_acquire) && _runtime.currentWorkerSlot() < 0)
-	{
-		shutdown();
-	}
-}
-
-JobHandle JobManager::submit(std::function<void()> work, const JobDesc& desc)
+struct JobManagerState
 {
-	if (!work)
+	JobRuntime& runtime;
+	std::thread::id mainThreadId;
+	std::atomic<bool> shuttingDown{false};
+	std::mutex mainQueueMutex;
+	std::deque<std::shared_ptr<JobNode>> mainThreadQueue;
+
+	explicit JobManagerState(JobRuntime& rt) : runtime(rt), mainThreadId(std::this_thread::get_id()) {}
+};
+
+JobManagerState* gState = nullptr;
+
+JobManagerState& requireState() noexcept
+{
+	if (!gState)
 	{
-		std::cerr << "JobManager: cannot submit empty task" << std::endl;
+		std::cerr << "JobManager: accessed before init() or after destroy()" << std::endl;
 		std::abort();
 	}
-
-	auto node = std::make_shared<JobNode>();
-	node->lane = desc.lane;
-	node->name = desc.name;
-	node->work = std::move(work);
-
-	if (_shuttingDown.load(std::memory_order_acquire))
-	{
-		completeNode(node, JobStatus::Cancelled);
-		return JobHandle(std::move(node));
-	}
-
-	for (const JobHandle& dep : desc.dependencies)
-	{
-		if (!dep._node) continue;
-
-		std::lock_guard<std::mutex> lock(dep._node->dependentsMutex);
-		if (!dep._node->closedForDependents)
-		{
-			node->remainingDeps.fetch_add(1, std::memory_order_relaxed);
-			dep._node->dependents.push_back(node);
-		}
-		else if (dep._node->status.load(std::memory_order_acquire) == JobStatus::Cancelled)
-		{
-			node->hasCancelledDependency.store(true, std::memory_order_relaxed);
-		}
-	}
-
-	if (node->remainingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1)
-	{
-		dispatchNode(node);
-	}
-
-	return JobHandle(std::move(node));
+	return *gState;
 }
 
-JobHandle JobManager::then(const JobHandle& dependency, std::function<void()> work, JobLane lane, const char* name)
+void completeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node, JobStatus finalStatus);
+void dispatchNode(JobManagerState& state, const std::shared_ptr<JobNode>& node);
+
+void executeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node)
 {
-	const JobHandle deps[] = {dependency};
-	return submit(std::move(work), JobDesc{lane, name, deps});
-}
-
-void JobManager::dispatchNode(const std::shared_ptr<JobNode>& node)
-{
-	if (_shuttingDown.load(std::memory_order_acquire) || node->hasCancelledDependency.load(std::memory_order_acquire))
+	if (state.shuttingDown.load(std::memory_order_acquire) ||
+	    node->hasCancelledDependency.load(std::memory_order_acquire))
 	{
-		completeNode(node, JobStatus::Cancelled);
-		return;
-	}
-
-	if (node->lane == JobLane::MainThread)
-	{
-		{
-			std::lock_guard<std::mutex> lock(_mainQueueMutex);
-			if (!_shuttingDown.load(std::memory_order_acquire))
-			{
-				_mainThreadQueue.push_back(node);
-				return;
-			}
-		}
-		completeNode(node, JobStatus::Cancelled);
-		return;
-	}
-
-	tf::Executor& targetExecutor =
-	    (node->lane == JobLane::Background) ? _runtime.backgroundExecutor() : _runtime.executor();
-
-	targetExecutor.silent_async([this, node]() { executeNode(node); });
-}
-
-void JobManager::executeNode(const std::shared_ptr<JobNode>& node)
-{
-	if (_shuttingDown.load(std::memory_order_acquire) || node->hasCancelledDependency.load(std::memory_order_acquire))
-	{
-		completeNode(node, JobStatus::Cancelled);
+		completeNode(state, node, JobStatus::Cancelled);
 		return;
 	}
 
@@ -116,10 +63,39 @@ void JobManager::executeNode(const std::shared_ptr<JobNode>& node)
 #endif
 		node->work();
 	}
-	completeNode(node, JobStatus::Completed);
+	completeNode(state, node, JobStatus::Completed);
 }
 
-void JobManager::completeNode(const std::shared_ptr<JobNode>& node, JobStatus finalStatus)
+void dispatchNode(JobManagerState& state, const std::shared_ptr<JobNode>& node)
+{
+	if (state.shuttingDown.load(std::memory_order_acquire) ||
+	    node->hasCancelledDependency.load(std::memory_order_acquire))
+	{
+		completeNode(state, node, JobStatus::Cancelled);
+		return;
+	}
+
+	if (node->lane == JobLane::MainThread)
+	{
+		{
+			std::lock_guard<std::mutex> lock(state.mainQueueMutex);
+			if (!state.shuttingDown.load(std::memory_order_acquire))
+			{
+				state.mainThreadQueue.push_back(node);
+				return;
+			}
+		}
+		completeNode(state, node, JobStatus::Cancelled);
+		return;
+	}
+
+	tf::Executor& targetExecutor =
+	    (node->lane == JobLane::Background) ? state.runtime.backgroundExecutor() : state.runtime.executor();
+
+	targetExecutor.silent_async([&state, node]() { executeNode(state, node); });
+}
+
+void completeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node, JobStatus finalStatus)
 {
 	node->work = nullptr;
 
@@ -141,13 +117,129 @@ void JobManager::completeNode(const std::shared_ptr<JobNode>& node, JobStatus fi
 
 		if (dependent->remainingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1)
 		{
-			dispatchNode(dependent);
+			dispatchNode(state, dependent);
 		}
 	}
+}
+} // namespace
+
+void JobManager::init(JobRuntime& runtime)
+{
+	if (gState)
+	{
+		std::cerr << "JobManager: init() called while already initialized" << std::endl;
+		std::abort();
+	}
+	gState = new JobManagerState(runtime);
+}
+
+void JobManager::shutdown()
+{
+	if (!gState) return;
+
+	if (gState->runtime.currentWorkerSlot() >= 0)
+	{
+		std::cerr << "JobManager: shutdown must be called outside worker threads" << std::endl;
+		std::abort();
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(gState->mainQueueMutex);
+		gState->shuttingDown.store(true, std::memory_order_release);
+	}
+
+	gState->runtime.waitForAll();
+
+	std::deque<std::shared_ptr<JobNode>> pendingMain;
+	{
+		std::lock_guard<std::mutex> lock(gState->mainQueueMutex);
+		pendingMain.swap(gState->mainThreadQueue);
+	}
+
+	for (const std::shared_ptr<JobNode>& node : pendingMain)
+	{
+		completeNode(*gState, node, JobStatus::Cancelled);
+	}
+}
+
+void JobManager::destroy()
+{
+	if (!gState) return;
+
+	if (!gState->shuttingDown.load(std::memory_order_acquire) && gState->runtime.currentWorkerSlot() < 0)
+	{
+		shutdown();
+	}
+
+	delete gState;
+	gState = nullptr;
+}
+
+bool JobManager::isInitialized() noexcept
+{
+	return gState != nullptr;
+}
+
+bool JobManager::isShuttingDown() noexcept
+{
+	return !gState || gState->shuttingDown.load(std::memory_order_acquire);
+}
+
+JobHandle JobManager::submit(std::function<void()> work, const JobDesc& desc)
+{
+	JobManagerState& state = requireState();
+
+	if (!work)
+	{
+		std::cerr << "JobManager: cannot submit empty task" << std::endl;
+		std::abort();
+	}
+
+	auto node = std::make_shared<JobNode>();
+	node->lane = desc.lane;
+	node->name = desc.name;
+	node->work = std::move(work);
+
+	if (state.shuttingDown.load(std::memory_order_acquire))
+	{
+		completeNode(state, node, JobStatus::Cancelled);
+		return JobHandle(std::move(node));
+	}
+
+	for (const JobHandle& dep : desc.dependencies)
+	{
+		if (!dep._node) continue;
+
+		std::lock_guard<std::mutex> lock(dep._node->dependentsMutex);
+		if (!dep._node->closedForDependents)
+		{
+			node->remainingDeps.fetch_add(1, std::memory_order_relaxed);
+			dep._node->dependents.push_back(node);
+		}
+		else if (dep._node->status.load(std::memory_order_acquire) == JobStatus::Cancelled)
+		{
+			node->hasCancelledDependency.store(true, std::memory_order_relaxed);
+		}
+	}
+
+	if (node->remainingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1)
+	{
+		dispatchNode(state, node);
+	}
+
+	return JobHandle(std::move(node));
+}
+
+JobHandle JobManager::then(const JobHandle& dependency, std::function<void()> work, JobLane lane, const char* name)
+{
+	const JobHandle deps[] = {dependency};
+	return submit(std::move(work), JobDesc{lane, name, deps});
 }
 
 void JobManager::wait(const JobHandle& handle)
 {
+	JobManagerState& state = requireState();
+
 	if (!handle._node) return;
 	if (JobNode::isTerminal(handle._node->status.load(std::memory_order_acquire))) return;
 
@@ -157,7 +249,7 @@ void JobManager::wait(const JobHandle& handle)
 		std::abort();
 	}
 
-	tf::Executor& workerExecutor = _runtime.executor();
+	tf::Executor& workerExecutor = state.runtime.executor();
 	if (workerExecutor.this_worker_id() >= 0)
 	{
 		workerExecutor.corun_until([&handle]()
@@ -165,7 +257,7 @@ void JobManager::wait(const JobHandle& handle)
 		return;
 	}
 
-	tf::Executor& bgExecutor = _runtime.backgroundExecutor();
+	tf::Executor& bgExecutor = state.runtime.backgroundExecutor();
 	if (bgExecutor.this_worker_id() >= 0)
 	{
 		bgExecutor.corun_until([&handle]()
@@ -190,6 +282,8 @@ void JobManager::waitAll(std::span<const JobHandle> handles)
 
 std::size_t JobManager::pumpMainThread(std::chrono::microseconds budget)
 {
+	JobManagerState& state = requireState();
+
 	if (!isMainThread())
 	{
 		std::cerr << "JobManager: pumpMainThread must be called on the main thread" << std::endl;
@@ -214,13 +308,13 @@ std::size_t JobManager::pumpMainThread(std::chrono::microseconds budget)
 
 		std::shared_ptr<JobNode> node;
 		{
-			std::lock_guard<std::mutex> lock(_mainQueueMutex);
-			if (_mainThreadQueue.empty()) break;
-			node = std::move(_mainThreadQueue.front());
-			_mainThreadQueue.pop_front();
+			std::lock_guard<std::mutex> lock(state.mainQueueMutex);
+			if (state.mainThreadQueue.empty()) break;
+			node = std::move(state.mainThreadQueue.front());
+			state.mainThreadQueue.pop_front();
 		}
 
-		executeNode(node);
+		executeNode(state, node);
 		++executedCount;
 	}
 
@@ -232,12 +326,13 @@ void JobManager::parallelForRange(std::size_t count, std::size_t grainSize,
 {
 	if (count == 0) return;
 
-	const std::size_t maxParticipants = _runtime.workerCount() + 1;
+	JobManagerState& state = requireState();
+	const std::size_t maxParticipants = state.runtime.workerCount() + 1;
 	const std::size_t targetChunks = maxParticipants * 4;
 	const std::size_t grain =
 	    grainSize > 0 ? grainSize : std::max<std::size_t>(1, (count + targetChunks - 1) / targetChunks);
 
-	if (count <= grain || _shuttingDown.load(std::memory_order_acquire))
+	if (count <= grain || state.shuttingDown.load(std::memory_order_acquire))
 	{
 #ifdef TRACY_ENABLE
 		ZoneTransientN(zone, name ? name : "JobManager::parallelFor", true);
@@ -274,7 +369,7 @@ void JobManager::parallelForRange(std::size_t count, std::size_t grainSize,
 		}
 	};
 
-	tf::Executor& workerExecutor = _runtime.executor();
+	tf::Executor& workerExecutor = state.runtime.executor();
 	for (std::size_t taskIndex = 0; taskIndex < asyncTaskCount; ++taskIndex)
 	{
 		workerExecutor.silent_async(
@@ -295,7 +390,7 @@ void JobManager::parallelForRange(std::size_t count, std::size_t grainSize,
 	{
 		workerExecutor.corun_until([&remainingTasks]() { return remainingTasks->load(std::memory_order_acquire) == 0; });
 	}
-	else if (tf::Executor& bgExecutor = _runtime.backgroundExecutor(); bgExecutor.this_worker_id() >= 0)
+	else if (tf::Executor& bgExecutor = state.runtime.backgroundExecutor(); bgExecutor.this_worker_id() >= 0)
 	{
 		bgExecutor.corun_until([&remainingTasks]() { return remainingTasks->load(std::memory_order_acquire) == 0; });
 	}
@@ -309,74 +404,42 @@ void JobManager::parallelForRange(std::size_t count, std::size_t grainSize,
 	}
 }
 
-std::size_t JobManager::workerCount() const noexcept
+std::size_t JobManager::workerCount() noexcept
 {
-	return _runtime.workerCount();
+	return requireState().runtime.workerCount();
 }
 
-std::size_t JobManager::backgroundWorkerCount() const noexcept
+std::size_t JobManager::backgroundWorkerCount() noexcept
 {
-	return _runtime.backgroundWorkerCount();
+	return requireState().runtime.backgroundWorkerCount();
 }
 
-std::size_t JobManager::totalWorkerCount() const noexcept
+std::size_t JobManager::totalWorkerCount() noexcept
 {
-	return _runtime.totalWorkerCount();
+	return requireState().runtime.totalWorkerCount();
 }
 
-int JobManager::currentWorkerIndex() const noexcept
+int JobManager::currentWorkerIndex() noexcept
 {
-	return _runtime.currentWorkerIndex();
+	return requireState().runtime.currentWorkerIndex();
 }
 
-int JobManager::currentBackgroundWorkerIndex() const noexcept
+int JobManager::currentBackgroundWorkerIndex() noexcept
 {
-	return _runtime.currentBackgroundWorkerIndex();
+	return requireState().runtime.currentBackgroundWorkerIndex();
 }
 
-int JobManager::currentWorkerSlot() const noexcept
+int JobManager::currentWorkerSlot() noexcept
 {
-	return _runtime.currentWorkerSlot();
+	return requireState().runtime.currentWorkerSlot();
 }
 
-bool JobManager::isMainThread() const noexcept
+bool JobManager::isMainThread() noexcept
 {
-	return std::this_thread::get_id() == _mainThreadId;
+	return std::this_thread::get_id() == requireState().mainThreadId;
 }
 
-bool JobManager::isWorkerThread() const noexcept
+bool JobManager::isWorkerThread() noexcept
 {
-	return _runtime.currentWorkerSlot() >= 0;
-}
-
-bool JobManager::isShuttingDown() const noexcept
-{
-	return _shuttingDown.load(std::memory_order_acquire);
-}
-
-void JobManager::shutdown()
-{
-	if (_runtime.currentWorkerSlot() >= 0)
-	{
-		std::cerr << "JobManager: shutdown must be called outside worker threads" << std::endl;
-		std::abort();
-	}
-
-	{
-		std::lock_guard<std::mutex> lock(_mainQueueMutex);
-		_shuttingDown.store(true, std::memory_order_release);
-	}
-
-	_runtime.waitForAll();
-
-	std::deque<std::shared_ptr<JobNode>> pendingMain;
-	{
-		std::lock_guard<std::mutex> lock(_mainQueueMutex);
-		pendingMain.swap(_mainThreadQueue);
-	}
-
-	for (const std::shared_ptr<JobNode>& node : pendingMain)
-	{
-		completeNode(node, JobStatus::Cancelled);
-	}
+	return requireState().runtime.currentWorkerSlot() >= 0;
 }

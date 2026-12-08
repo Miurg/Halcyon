@@ -23,9 +23,6 @@
 #include "GraphicsCore/Resources/Components/SceneInstanceComponent.hpp"
 #include "GraphicsCore/Resources/Factories/SceneInstanceFactory.hpp"
 #include "GraphicsCore/GraphicsContexts.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
-#include "JobsCore/Managers/JobManager.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -103,11 +100,10 @@ Orhescyon::Entity Smith::Renderables::forgeSceneInstance(Orhescyon::GeneralManag
 	VulkanDevice& vulkanDevice =
 	    *gm.getContextComponent<MainVulkanDeviceContext, VulkanDeviceComponent>()->vulkanDeviceInstance;
 	VmaAllocator allocator = gm.getContextComponent<VMAllocatorContext, VMAllocatorComponent>()->allocator;
-	JobManager& jobManager = *gm.getContextComponent<JobManagerContext, JobManagerComponent>()->jobManager;
 
 	SceneTemplateHandle sceneTemplateHandle = SceneInstanceFactory::loadSceneInstance(
 	    path, DEFAULT_VERTEX_INDEX_BUFFER, bufferManager, dSetComponent, descriptorManager, textureManager,
-	    renderAssetManager, sceneTemplateManager, materialManager, vulkanDevice, allocator, jobManager, sceneIndex);
+	    renderAssetManager, sceneTemplateManager, materialManager, vulkanDevice, allocator, sceneIndex);
 
 	const SceneTemplate& sceneTemplate = sceneTemplateManager.getSceneTemplate(sceneTemplateHandle);
 	if (sceneTemplate.renderAsset.id == -1)

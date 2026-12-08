@@ -5,8 +5,6 @@
 #include <thread>
 #include "PhysicsCore/Components/PhysTickRateComponent.hpp"
 #include "PhysicsCore/PhysContexts.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
 #include "JobsCore/Managers/JobManager.hpp"
 #include "PlatformCore/Components/WindowComponent.hpp"
 #include "PlatformCore/PlatformContexts.hpp"
@@ -22,7 +20,6 @@ void MainLoop::startLoop(GeneralManager& gm)
 	tracy::SetThreadName("Main");
 #endif
 	Window* window = gm.getContextComponent<MainWindowContext, WindowComponent>()->windowInstance;
-	JobManager* jobManager = gm.getContextComponent<JobManagerContext, JobManagerComponent>()->jobManager;
 	std::atomic<bool> physRunning{true};
 
 	std::jthread physThread(
@@ -65,7 +62,7 @@ void MainLoop::startLoop(GeneralManager& gm)
 	while (!window->shouldClose())
 	{
 		window->pollEvents();
-		jobManager->pumpMainThread(std::chrono::milliseconds(2));
+		JobManager::pumpMainThread(std::chrono::milliseconds(2));
 		gm.update();
 #ifdef TRACY_ENABLE
 		FrameMark;

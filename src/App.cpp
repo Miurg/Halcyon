@@ -11,9 +11,8 @@
 #include "DeletionQueueComponent.hpp"
 #include "DeletionQueueContext.hpp"
 #include "AudioCore/AudioInit.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
 #include "JobsCore/JobsInit.hpp"
+#include "JobsCore/Managers/JobManager.hpp"
 
 App::App(std::size_t workerCount) : jobRuntime(workerCount), gm(nullptr), deletionQueue(&gm)
 {
@@ -30,11 +29,7 @@ App::App(std::size_t workerCount) : jobRuntime(workerCount), gm(nullptr), deleti
 
 App::~App()
 {
-	if (auto* jobManagerComp = gm.getContextComponent<JobManagerContext, JobManagerComponent>();
-	    jobManagerComp && jobManagerComp->jobManager)
-	{
-		jobManagerComp->jobManager->shutdown();
-	}
+	JobManager::shutdown();
 	jobRuntime.waitForAll();
 }
 

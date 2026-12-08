@@ -4,8 +4,6 @@
 
 #include "DeletionQueueComponent.hpp"
 #include "DeletionQueueContext.hpp"
-#include "JobsCore/Components/JobManagerComponent.hpp"
-#include "JobsCore/JobsContexts.hpp"
 #include "JobsCore/Managers/JobManager.hpp"
 #include "JobsCore/OrhescyonTaskflowAdapter.hpp"
 
@@ -26,13 +24,10 @@ void JobsInit::initJobs(Orhescyon::GeneralManager& gm, JobRuntime& jobRuntime)
 {
 	DeletionQueue* dq = gm.getContextComponent<DeletionQueueContext, DeletionQueueComponent>()->queue;
 
-	Orhescyon::Entity jobManagerEntity = gm.createEntity();
-	JobManager* jobManager = new JobManager(jobRuntime);
-	gm.addComponentImmediate<JobManagerComponent>(jobManagerEntity, jobManager);
-	gm.registerContext<JobManagerContext>(jobManagerEntity);
-	dq->push_function([jobManager]() { delete jobManager; });
+	JobManager::init(jobRuntime);
+	dq->push_function([]() { JobManager::destroy(); });
 
-	OrhescyonTaskflowAdapter* ecsJobs = new OrhescyonTaskflowAdapter(*jobManager);
+	OrhescyonTaskflowAdapter* ecsJobs = new OrhescyonTaskflowAdapter();
 	gm.setJobSystem(ecsJobs);
 	dq->push_function([ecsJobs]() { delete ecsJobs; });
 }

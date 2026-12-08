@@ -11,13 +11,11 @@
 #include "GraphicsCore/VulkanDevice.hpp"
 #include "JobsCore/JobHandle.hpp"
 
-class JobManager;
-
 class ShaderReloader
 {
 public:
 	ShaderReloader(const std::string& shadersDir = "shaders", const std::string& outDir = "shaders");
-	void update(PipelineManager& pipelineManager, VulkanDevice& device, JobManager& jobManager);
+	void update(PipelineManager& pipelineManager, VulkanDevice& device);
 	[[nodiscard]] bool isReloading() const noexcept;
 
 private:
