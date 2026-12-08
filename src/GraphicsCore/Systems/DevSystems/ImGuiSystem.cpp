@@ -44,6 +44,9 @@
 #include "SmithCore/Renderables.hpp"
 #include "GraphicsCore/Systems/DevSystems/ComponentInspector.hpp"
 #include "GraphicsCore/Systems/DevSystems/FileInspector.hpp"
+#include "JobsCore/Components/JobManagerComponent.hpp"
+#include "JobsCore/JobsContexts.hpp"
+#include "JobsCore/Managers/JobManager.hpp"
 #include <exception>
 #include <chrono>
 #include <unordered_set>
@@ -82,7 +85,7 @@ void drawArenaBar(const RangeAllocator& arena, const char* label, size_t element
 	double capacityMb = arena.capacity() * static_cast<double>(elementSize) / (1024.0 * 1024.0);
 	ImGui::Text("%s: %.2f / %.2f MB used, %zu free block(s)", label, usedMb, capacityMb, arena.freeRanges().size());
 }
-}
+} // namespace
 
 struct ImGuiSystem::SceneCache
 {
@@ -453,7 +456,13 @@ void ImGuiSystem::update(GeneralManager& gm)
 			    gm.getContextComponent<PipelineManagerContext, PipelineManagerComponent>()->pipelineManager;
 			VulkanDevice* vulkanDevice =
 			    gm.getContextComponent<MainVulkanDeviceContext, VulkanDeviceComponent>()->vulkanDeviceInstance;
-			sr->update(*pipelineManager, *vulkanDevice);
+			JobManager* jobManager = gm.getContextComponent<JobManagerContext, JobManagerComponent>()->jobManager;
+			sr->update(*pipelineManager, *vulkanDevice, *jobManager);
+			if (cameraVisible && sr->isReloading())
+			{
+				ImGui::SameLine();
+				ImGui::TextDisabled("(compiling...)");
+			}
 		}
 
 		if (cameraVisible)

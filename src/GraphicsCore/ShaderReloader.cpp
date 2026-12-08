@@ -5,8 +5,13 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <regex>
 #include <sstream>
+#include <utility>
+
+#include "JobsCore/Managers/JobManager.hpp"
 
 namespace
 {
@@ -29,7 +34,7 @@ std::vector<std::string> findEntryPoints(const std::string& content)
 	if (std::regex_search(content, computeEntry)) entryPoints.push_back("computeMain");
 	return entryPoints;
 }
-}
+} // namespace
 
 ShaderReloader::ShaderReloader(const std::string& shadersDir, const std::string& outDir)
     : shadersDir(shadersDir), outDir(outDir)
@@ -126,15 +131,21 @@ void ShaderReloader::scanDirectory()
 	}
 }
 
-bool ShaderReloader::compileShader(const ShaderInfo& shader, const std::string& outSpvPath)
+bool ShaderReloader::isReloading() const noexcept
+{
+	return _activeReload.valid() && !_activeReload.isDone();
+}
+
+bool ShaderReloader::compileShader(const ShaderInfo& shader, const std::string& shadersDir,
+                                   const std::string& outSpvPath)
 {
 	std::string command =
 	    "slangc \"" + shader.sourcePath.string() +
 	    "\" -target spirv -profile spirv_1_6 -emit-spirv-directly -fvk-use-entrypoint-name"
 	    " -capability SPV_KHR_non_semantic_info+SPV_GOOGLE_user_type+spvDerivativeControl+spvImageQuery+"
 	    "spvImageGatherExtended+spvSparseResidency+spvMinLod+spvFragmentFullyCoveredEXT+spvShaderNonUniformEXT"
-	    " -I \"" + (std::filesystem::path(shadersDir).parent_path() / "include").string() +
-	    "\" -I \"" + shadersDir + "\"";
+	    " -I \"" +
+	    (std::filesystem::path(shadersDir).parent_path() / "include").string() + "\" -I \"" + shadersDir + "\"";
 	for (const auto& entry : shader.entryPoints)
 	{
 		command += " -entry " + entry;
@@ -151,8 +162,10 @@ bool ShaderReloader::compileShader(const ShaderInfo& shader, const std::string& 
 	return true;
 }
 
-void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& device)
+void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& device, JobManager& jobManager)
 {
+	if (isReloading()) return;
+
 	const auto now = std::chrono::steady_clock::now();
 	if (now < nextPollTime) return;
 	nextPollTime = now + std::chrono::milliseconds(100);
@@ -175,25 +188,65 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 
 	if (!std::filesystem::exists(outDir)) std::filesystem::create_directories(outDir);
 
-	std::unordered_set<std::string> rebuiltShaders;
+	struct ReloadBatchResult
+	{
+		std::mutex mutex;
+		std::unordered_set<std::string> rebuiltShaders;
+	};
+
+	auto batchResult = std::make_shared<ReloadBatchResult>();
+	std::vector<JobHandle> compileJobs;
+	compileJobs.reserve(dirtyShaders.size());
+
 	for (const std::string& shaderPath : dirtyShaders)
 	{
 		auto shaderIt = entryShaders.find(shaderPath);
 		if (shaderIt == entryShaders.end()) continue;
 
-		const ShaderInfo& shader = shaderIt->second;
-		const std::string outputFile = shader.outputName + ".spv";
-		const std::string outSpvPath = (std::filesystem::path(outDir) / outputFile).string();
-		if (compileShader(shader, outSpvPath)) rebuiltShaders.insert(outputFile);
+		ShaderInfo shader = shaderIt->second;
+		std::string outputFile = shader.outputName + ".spv";
+		std::string outSpvPath = (std::filesystem::path(outDir) / outputFile).string();
+		std::string shadersDirCopy = shadersDir;
+
+		compileJobs.push_back(jobManager.submit(
+		    [shader = std::move(shader), shadersDirCopy = std::move(shadersDirCopy), outSpvPath = std::move(outSpvPath),
+		     outputFile = std::move(outputFile), batchResult]()
+		    {
+			    if (compileShader(shader, shadersDirCopy, outSpvPath))
+			    {
+				    std::lock_guard<std::mutex> lock(batchResult->mutex);
+				    batchResult->rebuiltShaders.insert(outputFile);
+			    }
+		    },
+		    JobDesc{JobLane::Background, "ShaderReloader::compileShader"}));
 	}
 
-	if (rebuiltShaders.empty()) return;
+	if (compileJobs.empty()) return;
 
-	device.device.waitIdle();
-	for (const auto& [pipelineName, builtDesc] : pipelineManager.pipelines)
+	PipelineManager* pipelineManagerPtr = &pipelineManager;
+	VulkanDevice* devicePtr = &device;
+
+	auto rebuildPipelines = [batchResult, pipelineManagerPtr, devicePtr]()
 	{
-		if (!rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
-		std::cout << "ShaderReloader rebuilding pipeline: " << pipelineName << std::endl;
-		pipelineManager.rebuild(pipelineName);
+		if (batchResult->rebuiltShaders.empty()) return;
+
+		devicePtr->device.waitIdle();
+		for (const auto& [pipelineName, builtDesc] : pipelineManagerPtr->pipelines)
+		{
+			if (!batchResult->rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
+			std::cout << "ShaderReloader rebuilding pipeline: " << pipelineName << std::endl;
+			pipelineManagerPtr->rebuild(pipelineName);
+		}
+	};
+
+	if (compileJobs.size() == 1)
+	{
+		_activeReload =
+		    jobManager.then(compileJobs[0], std::move(rebuildPipelines), JobLane::MainThread, "ShaderReloader::rebuild");
+	}
+	else
+	{
+		_activeReload = jobManager.submit(std::move(rebuildPipelines),
+		                                  JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs});
 	}
 }

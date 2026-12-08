@@ -9,12 +9,16 @@
 
 #include "GraphicsCore/Managers/PipelineManager.hpp"
 #include "GraphicsCore/VulkanDevice.hpp"
+#include "JobsCore/JobHandle.hpp"
+
+class JobManager;
 
 class ShaderReloader
 {
 public:
 	ShaderReloader(const std::string& shadersDir = "shaders", const std::string& outDir = "shaders");
-	void update(PipelineManager& pipelineManager, VulkanDevice& device);
+	void update(PipelineManager& pipelineManager, VulkanDevice& device, JobManager& jobManager);
+	[[nodiscard]] bool isReloading() const noexcept;
 
 private:
 	struct ShaderInfo
@@ -30,11 +34,11 @@ private:
 	std::unordered_map<std::string, ShaderInfo> entryShaders;
 	std::unordered_map<std::string, std::unordered_set<std::string>> dependentShaders;
 	std::chrono::steady_clock::time_point nextPollTime{};
+	JobHandle _activeReload;
 
-	bool compileShader(const ShaderInfo& shader, const std::string& outSpvPath);
+	static bool compileShader(const ShaderInfo& shader, const std::string& shadersDir, const std::string& outSpvPath);
 	void scanDirectory();
-	void collectDependencies(const std::filesystem::path& sourcePath,
-	                         std::unordered_set<std::string>& dependencies,
+	void collectDependencies(const std::filesystem::path& sourcePath, std::unordered_set<std::string>& dependencies,
 	                         std::unordered_set<std::string>& visited) const;
 	std::string readFileContent(const std::string& filepath) const;
 };
