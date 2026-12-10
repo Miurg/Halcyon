@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "JobsCore/CancellationToken.hpp"
 #include "JobsCore/JobTypes.hpp"
 
 struct JobNode
@@ -18,10 +19,12 @@ struct JobNode
 
 	JobLane lane = JobLane::Worker;
 	const char* name = nullptr;
+	CancellationToken cancelToken{};
 	std::function<void()> work;
 
 	std::mutex dependentsMutex;
 	bool closedForDependents = false;
+	bool countedInStats = false;
 	std::vector<std::shared_ptr<JobNode>> dependents;
 
 	[[nodiscard]] static bool isTerminal(JobStatus s) noexcept

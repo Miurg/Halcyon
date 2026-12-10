@@ -5,8 +5,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
-#include <memory>
-#include <mutex>
 #include <regex>
 #include <sstream>
 #include <utility>
@@ -41,6 +39,11 @@ ShaderReloader::ShaderReloader(const std::string& shadersDir, const std::string&
 {
 	std::cout << "ShaderReloader initialized checking: " << this->shadersDir << std::endl;
 	scanDirectory();
+}
+
+ShaderReloader::~ShaderReloader()
+{
+	_cancelSource.cancel();
 }
 
 std::string ShaderReloader::readFileContent(const std::string& filepath) const
@@ -188,15 +191,12 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 
 	if (!std::filesystem::exists(outDir)) std::filesystem::create_directories(outDir);
 
-	struct ReloadBatchResult
-	{
-		std::mutex mutex;
-		std::unordered_set<std::string> rebuiltShaders;
-	};
-
-	auto batchResult = std::make_shared<ReloadBatchResult>();
+	std::vector<JobFuture<std::string>> compileFutures;
 	std::vector<JobHandle> compileJobs;
+	compileFutures.reserve(dirtyShaders.size());
 	compileJobs.reserve(dirtyShaders.size());
+
+	CancellationToken cancelToken = _cancelSource.token();
 
 	for (const std::string& shaderPath : dirtyShaders)
 	{
@@ -208,17 +208,17 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 		std::string outSpvPath = (std::filesystem::path(outDir) / outputFile).string();
 		std::string shadersDirCopy = shadersDir;
 
-		compileJobs.push_back(JobManager::submit(
+		JobFuture<std::string> future = JobManager::submitAsync(
 		    [shader = std::move(shader), shadersDirCopy = std::move(shadersDirCopy), outSpvPath = std::move(outSpvPath),
-		     outputFile = std::move(outputFile), batchResult]()
+		     outputFile = std::move(outputFile), cancelToken]() -> std::string
 		    {
-			    if (compileShader(shader, shadersDirCopy, outSpvPath))
-			    {
-				    std::lock_guard<std::mutex> lock(batchResult->mutex);
-				    batchResult->rebuiltShaders.insert(outputFile);
-			    }
+			    if (cancelToken.isCancelled()) return {};
+			    return compileShader(shader, shadersDirCopy, outSpvPath) ? outputFile : std::string{};
 		    },
-		    JobDesc{JobLane::Background, "ShaderReloader::compileShader"}));
+		    JobDesc{JobLane::Background, "ShaderReloader::compileShader", {}, cancelToken});
+
+		compileJobs.push_back(future.handle());
+		compileFutures.push_back(std::move(future));
 	}
 
 	if (compileJobs.empty()) return;
@@ -226,14 +226,25 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 	PipelineManager* pipelineManagerPtr = &pipelineManager;
 	VulkanDevice* devicePtr = &device;
 
-	auto rebuildPipelines = [batchResult, pipelineManagerPtr, devicePtr]()
+	auto rebuildPipelines =
+	    [compileFutures = std::move(compileFutures), pipelineManagerPtr, devicePtr, cancelToken]() mutable
 	{
-		if (batchResult->rebuiltShaders.empty()) return;
+		if (cancelToken.isCancelled()) return;
+
+		std::unordered_set<std::string> rebuiltShaders;
+		for (auto& future : compileFutures)
+		{
+			if (!future.hasValue()) continue;
+			std::string outputFile = future.get();
+			if (!outputFile.empty()) rebuiltShaders.insert(std::move(outputFile));
+		}
+
+		if (rebuiltShaders.empty()) return;
 
 		devicePtr->device.waitIdle();
 		for (const auto& [pipelineName, builtDesc] : pipelineManagerPtr->pipelines)
 		{
-			if (!batchResult->rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
+			if (!rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
 			std::cout << "ShaderReloader rebuilding pipeline: " << pipelineName << std::endl;
 			pipelineManagerPtr->rebuild(pipelineName);
 		}
@@ -246,7 +257,8 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 	}
 	else
 	{
-		_activeReload = JobManager::submit(std::move(rebuildPipelines),
-		                                   JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs});
+		_activeReload =
+		    JobManager::submit(std::move(rebuildPipelines),
+		                       JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs, cancelToken});
 	}
 }

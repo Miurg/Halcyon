@@ -26,6 +26,12 @@ struct JobManagerState
 	JobRuntime& runtime;
 	std::thread::id mainThreadId;
 	std::atomic<bool> shuttingDown{false};
+	CancellationSource shutdownCancelSource;
+
+	std::atomic<std::size_t> pendingWorkerJobs{0};
+	std::atomic<std::size_t> pendingBackgroundJobs{0};
+	std::atomic<std::size_t> pendingMainThreadJobs{0};
+
 	std::mutex mainQueueMutex;
 	std::deque<std::shared_ptr<JobNode>> mainThreadQueue;
 
@@ -44,13 +50,32 @@ JobManagerState& requireState() noexcept
 	return *gState;
 }
 
+std::atomic<std::size_t>& pendingCounterForLane(JobManagerState& state, JobLane lane) noexcept
+{
+	switch (lane)
+	{
+	case JobLane::Background:
+		return state.pendingBackgroundJobs;
+	case JobLane::MainThread:
+		return state.pendingMainThreadJobs;
+	case JobLane::Worker:
+	default:
+		return state.pendingWorkerJobs;
+	}
+}
+
+[[nodiscard]] bool shouldCancelNode(const JobManagerState& state, const JobNode& node) noexcept
+{
+	return state.shuttingDown.load(std::memory_order_acquire) ||
+	       node.hasCancelledDependency.load(std::memory_order_acquire) || node.cancelToken.isCancelled();
+}
+
 void completeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node, JobStatus finalStatus);
 void dispatchNode(JobManagerState& state, const std::shared_ptr<JobNode>& node);
 
 void executeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node)
 {
-	if (state.shuttingDown.load(std::memory_order_acquire) ||
-	    node->hasCancelledDependency.load(std::memory_order_acquire))
+	if (shouldCancelNode(state, *node))
 	{
 		completeNode(state, node, JobStatus::Cancelled);
 		return;
@@ -68,8 +93,7 @@ void executeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node)
 
 void dispatchNode(JobManagerState& state, const std::shared_ptr<JobNode>& node)
 {
-	if (state.shuttingDown.load(std::memory_order_acquire) ||
-	    node->hasCancelledDependency.load(std::memory_order_acquire))
+	if (shouldCancelNode(state, *node))
 	{
 		completeNode(state, node, JobStatus::Cancelled);
 		return;
@@ -100,12 +124,24 @@ void completeNode(JobManagerState& state, const std::shared_ptr<JobNode>& node, 
 	node->work = nullptr;
 
 	std::vector<std::shared_ptr<JobNode>> readyDependents;
+	bool decrementStats = false;
 	{
 		std::lock_guard<std::mutex> lock(node->dependentsMutex);
+		if (node->countedInStats)
+		{
+			node->countedInStats = false;
+			decrementStats = true;
+		}
 		node->closedForDependents = true;
 		node->status.store(finalStatus, std::memory_order_release);
 		readyDependents = std::move(node->dependents);
 	}
+
+	if (decrementStats)
+	{
+		pendingCounterForLane(state, node->lane).fetch_sub(1, std::memory_order_relaxed);
+	}
+
 	node->status.notify_all();
 
 	for (const std::shared_ptr<JobNode>& dependent : readyDependents)
@@ -147,6 +183,7 @@ void JobManager::shutdown()
 		std::lock_guard<std::mutex> lock(gState->mainQueueMutex);
 		gState->shuttingDown.store(true, std::memory_order_release);
 	}
+	gState->shutdownCancelSource.cancel();
 
 	gState->runtime.waitForAll();
 
@@ -185,6 +222,11 @@ bool JobManager::isShuttingDown() noexcept
 	return !gState || gState->shuttingDown.load(std::memory_order_acquire);
 }
 
+CancellationToken JobManager::shutdownToken() noexcept
+{
+	return requireState().shutdownCancelSource.token();
+}
+
 JobHandle JobManager::submit(std::function<void()> work, const JobDesc& desc)
 {
 	JobManagerState& state = requireState();
@@ -198,9 +240,12 @@ JobHandle JobManager::submit(std::function<void()> work, const JobDesc& desc)
 	auto node = std::make_shared<JobNode>();
 	node->lane = desc.lane;
 	node->name = desc.name;
+	node->cancelToken = desc.cancelToken;
 	node->work = std::move(work);
+	node->countedInStats = true;
+	pendingCounterForLane(state, node->lane).fetch_add(1, std::memory_order_relaxed);
 
-	if (state.shuttingDown.load(std::memory_order_acquire))
+	if (shouldCancelNode(state, *node))
 	{
 		completeNode(state, node, JobStatus::Cancelled);
 		return JobHandle(std::move(node));
@@ -442,4 +487,17 @@ bool JobManager::isMainThread() noexcept
 bool JobManager::isWorkerThread() noexcept
 {
 	return requireState().runtime.currentWorkerSlot() >= 0;
+}
+
+JobStats JobManager::stats() noexcept
+{
+	if (!gState) return {};
+
+	JobStats result;
+	result.workerThreads = gState->runtime.workerCount();
+	result.backgroundThreads = gState->runtime.backgroundWorkerCount();
+	result.pendingWorkerJobs = gState->pendingWorkerJobs.load(std::memory_order_relaxed);
+	result.pendingBackgroundJobs = gState->pendingBackgroundJobs.load(std::memory_order_relaxed);
+	result.pendingMainThreadJobs = gState->pendingMainThreadJobs.load(std::memory_order_relaxed);
+	return result;
 }

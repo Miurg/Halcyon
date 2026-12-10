@@ -44,6 +44,7 @@
 #include "SmithCore/Renderables.hpp"
 #include "GraphicsCore/Systems/DevSystems/ComponentInspector.hpp"
 #include "GraphicsCore/Systems/DevSystems/FileInspector.hpp"
+#include "JobsCore/Managers/JobManager.hpp"
 #include <exception>
 #include <chrono>
 #include <unordered_set>
@@ -261,6 +262,14 @@ void ImGuiSystem::drawMemoryWindow(GeneralManager& gm)
 		            renderAssetManager->freeMeshSlotCount());
 		ImGui::Text("Render assets: %zu total, %zu free", renderAssetManager->renderAssetCount(),
 		            renderAssetManager->freeRenderAssetSlotCount());
+	}
+
+	{
+		ImGui::SeparatorText("Job system");
+		const JobStats stats = JobManager::stats();
+		ImGui::Text("Workers    : %zu thread(s), %zu pending", stats.workerThreads, stats.pendingWorkerJobs);
+		ImGui::Text("Background : %zu thread(s), %zu pending", stats.backgroundThreads, stats.pendingBackgroundJobs);
+		ImGui::Text("Main queue : %zu pending", stats.pendingMainThreadJobs);
 	}
 
 	{
