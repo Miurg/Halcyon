@@ -3,20 +3,30 @@
 #include <chrono>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <memory>
 #include <span>
-#include <type_traits>
-#include <utility>
 
 #include "HalcyonExport.hpp"
-#include "JobsCore/CancellationToken.hpp"
-#include "JobsCore/JobDesc.hpp"
-#include "JobsCore/JobFuture.hpp"
 #include "JobsCore/JobHandle.hpp"
-#include "JobsCore/JobTypes.hpp"
 
 class JobRuntime;
+
+enum class JobLane : uint8_t
+{
+	Worker = 0,
+	Background = 1,
+	MainThread = 2
+};
+
+struct HALCYON_API JobStats
+{
+	std::size_t workerThreads = 0;
+	std::size_t backgroundThreads = 0;
+	std::size_t pendingWorkerJobs = 0;
+	std::size_t pendingBackgroundJobs = 0;
+	std::size_t pendingMainThreadJobs = 0;
+};
 
 class HALCYON_API JobManager final
 {
@@ -29,42 +39,8 @@ public:
 
 	[[nodiscard]] static bool isInitialized() noexcept;
 	[[nodiscard]] static bool isShuttingDown() noexcept;
-	[[nodiscard]] static CancellationToken shutdownToken() noexcept;
 
-	static JobHandle submit(std::function<void()> work, const JobDesc& desc = {});
-
-	template <typename Func>
-	   requires std::invocable<std::decay_t<Func>&>
-	static auto submitAsync(Func&& work, const JobDesc& desc = {})
-	    -> JobFuture<std::invoke_result_t<std::decay_t<Func>&>>
-	{
-		using DecayedFunc = std::decay_t<Func>;
-		using ResultType = std::invoke_result_t<DecayedFunc&>;
-		static_assert(!std::is_reference_v<ResultType>,
-		              "JobManager::submitAsync does not support reference return types");
-
-		auto futureState = std::make_shared<detail::JobFutureState<ResultType>>();
-		auto sharedWork = std::make_shared<DecayedFunc>(std::forward<Func>(work));
-
-		JobHandle handle = submit(
-		    [futureState, sharedWork]()
-		    {
-			    if constexpr (std::is_void_v<ResultType>)
-			    {
-				    (*sharedWork)();
-			    }
-			    else
-			    {
-				    futureState->value.emplace((*sharedWork)());
-			    }
-		    },
-		    desc);
-
-		return JobFuture<ResultType>(std::move(handle), std::move(futureState));
-	}
-
-	static JobHandle then(const JobHandle& dependency, std::function<void()> work, JobLane lane = JobLane::Worker,
-	                      const char* name = nullptr);
+	static JobHandle submit(std::function<void()> work, JobLane lane = JobLane::Worker, const char* name = nullptr);
 
 	static void wait(const JobHandle& handle);
 	static void waitAll(std::span<const JobHandle> handles);
@@ -111,9 +87,3 @@ private:
 	                             const std::function<void(std::size_t begin, std::size_t end)>& body,
 	                             const char* name = nullptr);
 };
-
-template <typename T>
-inline void JobFuture<T>::wait() const
-{
-	if (_handle.valid()) JobManager::wait(_handle);
-}

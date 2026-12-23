@@ -13,11 +13,5 @@ bool JobHandle::valid() const noexcept
 
 bool JobHandle::isDone() const noexcept
 {
-	return !_node || JobNode::isTerminal(_node->status.load(std::memory_order_acquire));
-}
-
-JobStatus JobHandle::status() const noexcept
-{
-	if (!_node) return JobStatus::Completed;
-	return _node->status.load(std::memory_order_acquire);
+	return !_node || _node->done.load(std::memory_order_acquire);
 }

@@ -41,11 +41,6 @@ ShaderReloader::ShaderReloader(const std::string& shadersDir, const std::string&
 	scanDirectory();
 }
 
-ShaderReloader::~ShaderReloader()
-{
-	_cancelSource.cancel();
-}
-
 std::string ShaderReloader::readFileContent(const std::string& filepath) const
 {
 	std::ifstream file(filepath);
@@ -136,7 +131,7 @@ void ShaderReloader::scanDirectory()
 
 bool ShaderReloader::isReloading() const noexcept
 {
-	return _activeReload.valid() && !_activeReload.isDone();
+	return _reloading->load(std::memory_order_acquire);
 }
 
 bool ShaderReloader::compileShader(const ShaderInfo& shader, const std::string& shadersDir,
@@ -191,12 +186,15 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 
 	if (!std::filesystem::exists(outDir)) std::filesystem::create_directories(outDir);
 
-	std::vector<JobFuture<std::string>> compileFutures;
-	std::vector<JobHandle> compileJobs;
-	compileFutures.reserve(dirtyShaders.size());
-	compileJobs.reserve(dirtyShaders.size());
+	struct CompileItem
+	{
+		ShaderInfo shader;
+		std::string outputFile;
+		std::string outSpvPath;
+	};
 
-	CancellationToken cancelToken = _cancelSource.token();
+	std::vector<CompileItem> items;
+	items.reserve(dirtyShaders.size());
 
 	for (const std::string& shaderPath : dirtyShaders)
 	{
@@ -206,59 +204,50 @@ void ShaderReloader::update(PipelineManager& pipelineManager, VulkanDevice& devi
 		ShaderInfo shader = shaderIt->second;
 		std::string outputFile = shader.outputName + ".spv";
 		std::string outSpvPath = (std::filesystem::path(outDir) / outputFile).string();
-		std::string shadersDirCopy = shadersDir;
-
-		JobFuture<std::string> future = JobManager::submitAsync(
-		    [shader = std::move(shader), shadersDirCopy = std::move(shadersDirCopy), outSpvPath = std::move(outSpvPath),
-		     outputFile = std::move(outputFile), cancelToken]() -> std::string
-		    {
-			    if (cancelToken.isCancelled()) return {};
-			    return compileShader(shader, shadersDirCopy, outSpvPath) ? outputFile : std::string{};
-		    },
-		    JobDesc{JobLane::Background, "ShaderReloader::compileShader", {}, cancelToken});
-
-		compileJobs.push_back(future.handle());
-		compileFutures.push_back(std::move(future));
+		items.push_back({std::move(shader), std::move(outputFile), std::move(outSpvPath)});
 	}
 
-	if (compileJobs.empty()) return;
+	if (items.empty()) return;
 
+	_reloading->store(true, std::memory_order_release);
+	auto reloadingFlag = _reloading;
+	std::string shadersDirCopy = shadersDir;
 	PipelineManager* pipelineManagerPtr = &pipelineManager;
 	VulkanDevice* devicePtr = &device;
 
-	auto rebuildPipelines =
-	    [compileFutures = std::move(compileFutures), pipelineManagerPtr, devicePtr, cancelToken]() mutable
-	{
-		if (cancelToken.isCancelled()) return;
+	JobManager::submit(
+	    [items = std::move(items), shadersDirCopy = std::move(shadersDirCopy), pipelineManagerPtr, devicePtr,
+	     reloadingFlag]()
+	    {
+		    std::unordered_set<std::string> rebuiltShaders;
+		    for (const auto& item : items)
+		    {
+			    if (JobManager::isShuttingDown()) break;
+			    if (compileShader(item.shader, shadersDirCopy, item.outSpvPath))
+			    {
+				    rebuiltShaders.insert(item.outputFile);
+			    }
+		    }
 
-		std::unordered_set<std::string> rebuiltShaders;
-		for (auto& future : compileFutures)
-		{
-			if (!future.hasValue()) continue;
-			std::string outputFile = future.get();
-			if (!outputFile.empty()) rebuiltShaders.insert(std::move(outputFile));
-		}
+		    if (rebuiltShaders.empty() || JobManager::isShuttingDown())
+		    {
+			    reloadingFlag->store(false, std::memory_order_release);
+			    return;
+		    }
 
-		if (rebuiltShaders.empty()) return;
-
-		devicePtr->device.waitIdle();
-		for (const auto& [pipelineName, builtDesc] : pipelineManagerPtr->pipelines)
-		{
-			if (!rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
-			std::cout << "ShaderReloader rebuilding pipeline: " << pipelineName << std::endl;
-			pipelineManagerPtr->rebuild(pipelineName);
-		}
-	};
-
-	if (compileJobs.size() == 1)
-	{
-		_activeReload =
-		    JobManager::then(compileJobs[0], std::move(rebuildPipelines), JobLane::MainThread, "ShaderReloader::rebuild");
-	}
-	else
-	{
-		_activeReload =
-		    JobManager::submit(std::move(rebuildPipelines),
-		                       JobDesc{JobLane::MainThread, "ShaderReloader::rebuild", compileJobs, cancelToken});
-	}
+		    JobManager::submit(
+		        [rebuiltShaders = std::move(rebuiltShaders), pipelineManagerPtr, devicePtr, reloadingFlag]()
+		        {
+			        devicePtr->device.waitIdle();
+			        for (const auto& [pipelineName, builtDesc] : pipelineManagerPtr->pipelines)
+			        {
+				        if (!rebuiltShaders.contains(builtDesc.desc.shaderPath)) continue;
+				        std::cout << "ShaderReloader rebuilding pipeline: " << pipelineName << std::endl;
+				        pipelineManagerPtr->rebuild(pipelineName);
+			        }
+			        reloadingFlag->store(false, std::memory_order_release);
+		        },
+		        JobLane::MainThread, "ShaderReloader::rebuild");
+	    },
+	    JobLane::Background, "ShaderReloader::compile");
 }

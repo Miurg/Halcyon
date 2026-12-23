@@ -71,7 +71,7 @@ GltfLoader::loadRenderAssetFromFile(const char path[MAX_PATH_LEN], int vertexInd
 					    if (!firstError) firstError = std::current_exception();
 				    }
 			    },
-			    JobDesc{JobLane::Worker, "GltfLoader::parseMesh"}));
+			    JobLane::Worker, "GltfLoader::parseMesh"));
 		}
 
 		JobManager::waitAll(meshJobs);
